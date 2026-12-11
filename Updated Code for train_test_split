@@ -1,0 +1,129 @@
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import (
+    AdaBoostClassifier,
+    GradientBoostingClassifier,
+    RandomForestClassifier,
+)
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score
+from sklearn.model_selection import GridSearchCV
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+
+RNG_SEED = 12345
+METADATA_DIR = "fma/data/fma_metadata"
+
+SELECTED_FEATURES = [
+    ("chroma_cens", "max", "10"),
+    ("chroma_stft", "skew", "04"),
+    ("mfcc", "max", "04"),
+    ("mfcc", "mean", "14"),
+    ("mfcc", "median", "03"),
+    ("mfcc", "std", "13"),
+    ("spectral_contrast", "median", "02"),
+    ("spectral_contrast", "skew", "04"),
+    ("spectral_rolloff", "median", "01"),
+    ("tonnetz", "max", "04"),
+]
+
+
+def main():
+    # Load the data and match features to genres by track ID.
+    tracks = pd.read_csv(f"{METADATA_DIR}/tracks.csv", header=[0, 1], index_col=0)
+    features = pd.read_csv(
+        f"{METADATA_DIR}/features.csv", header=[0, 1, 2], index_col=0
+    )
+
+    genres = tracks.loc[tracks[("set", "subset")].eq("small"), ("track", "genre_top")]
+    genres = genres.dropna()
+    shared_ids = genres.index.intersection(features.index)
+
+    X = features.loc[shared_ids, SELECTED_FEATURES].to_numpy()
+    y = genres.loc[shared_ids].to_numpy()
+
+    # Use the official FMA training and validation splits.
+    # Keep the official test tracks for the final evaluation.
+    split = tracks.loc[shared_ids, ("set", "split")].to_numpy()
+    train_mask = split == "training"
+    val_mask = split == "validation"
+
+    Xtrain = X[train_mask]
+    ytrain = y[train_mask]
+    Xval = X[val_mask]
+    yval = y[val_mask]
+
+    print(f"Training tracks: {len(ytrain)}")
+    print(f"Validation tracks: {len(yval)}")
+
+    # Find the most common training genre and use it for every validation track.
+    majority_genre = pd.Series(ytrain).mode().iat[0]
+    baseline_acc = np.mean(yval == majority_genre)
+
+    # Set up the models and the settings to try.
+    boosting_grid = {
+        "model__learning_rate": [0.01, 0.1],
+        "model__n_estimators": [20, 60, 100],
+    }
+
+    configurations = [
+        (
+            "Logistic regression",
+            LogisticRegression(solver="saga", max_iter=3000, random_state=RNG_SEED),
+            {
+                "model__l1_ratio": [0.0, 1.0],
+                "model__C": np.logspace(-3, 1, 5),
+            },
+            StandardScaler(),
+        ),
+        (
+            "Random forest",
+            RandomForestClassifier(random_state=RNG_SEED),
+            {
+                "model__max_features": [3, None],
+                "model__n_estimators": [2, 42, 82],
+            },
+            "passthrough",
+        ),
+        (
+            "AdaBoost",
+            AdaBoostClassifier(random_state=RNG_SEED),
+            boosting_grid,
+            "passthrough",
+        ),
+        (
+            "Gradient boosted trees",
+            GradientBoostingClassifier(random_state=RNG_SEED),
+            boosting_grid,
+            "passthrough",
+        ),
+    ]
+
+    # Tune each model using three-fold CV within the official training set.
+    all_models = []
+    for name, model, param_grid, scaler in configurations:
+        pipeline = Pipeline([("scaler", scaler), ("model", model)])
+        search = GridSearchCV(pipeline, param_grid, scoring="accuracy", cv=3)
+        search.fit(Xtrain, ytrain)
+
+        # Score the fitted model on the same validation tracks as our notebook.
+        val_accuracy = accuracy_score(yval, search.best_estimator_.predict(Xval))
+        all_models.append((name, search.best_score_, val_accuracy))
+
+        print(f"\n{name}")
+        print(f"  Best parameters: {search.best_params_}")
+        print(f"  Training CV accuracy: {search.best_score_:.2%}")
+        print(f"  Official validation accuracy: {val_accuracy:.2%}")
+
+    # Keep the original rule of picking the winner by training CV accuracy.
+    best_name, best_cv_score, best_val_accuracy = max(
+        all_models, key=lambda entry: entry[1]
+    )
+
+    print(f"\nBest model by training CV: {best_name} ({best_cv_score:.2%})")
+    print(f"Winner's official validation accuracy: {best_val_accuracy:.2%}")
+    print(f"Majority-class baseline on validation: {baseline_acc:.2%}")
+
+
+if __name__ == "__main__":
+    main()
